@@ -3,12 +3,14 @@ package distIBE
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
 
 	"github.com/drand/kyber"
 	bls "github.com/drand/kyber-bls12381"
+	"github.com/drand/kyber/group/mod"
 	"github.com/drand/kyber/pairing"
 	// "github.com/drand/kyber/proof"
 )
@@ -60,26 +62,51 @@ func newPolynomial(threshold uint32) PolynomialCoeff {
 	return poly
 }
 
-func createRandomPolynomial(threshold uint32, masterSecretKey kyber.Scalar, groupOrder *big.Int) (poly PolynomialCoeff, err error) {
-	if groupOrder.Sign() < 0 {
-		return PolynomialCoeff{}, fmt.Errorf("group order is negative")
-	}
-	poly = newPolynomial(threshold)
 
+func scalarFieldOrder() (*big.Int, error) {
+	s, ok := bls.NewKyberScalar().(*mod.Int)
+	if !ok || s.M == nil || s.M.Sign() <= 0 {
+		return nil, errors.New("unexpected BLS12-381 scalar implementation")
+	}
+	return new(big.Int).Set(s.M), nil
+}
+
+
+func randomNonZeroScalar() (kyber.Scalar, error) {
+	q, err := scalarFieldOrder()
+	if err != nil {
+		return nil, err
+	}
+	one := big.NewInt(1)
+	qMinusOne := new(big.Int).Sub(q, one)
+
+	r, err := rand.Int(rand.Reader, qMinusOne) // uniform in [0, q-2]
+	if err != nil {
+		return nil, fmt.Errorf("reading randomness: %w", err)
+	}
+	r.Add(r, one) // uniform in [1, q-1]
+
+	return mod.NewInt(r, q), nil
+}
+
+
+func createRandomPolynomial(threshold uint32, masterSecretKey kyber.Scalar) (poly PolynomialCoeff, err error) {
+	if threshold == 0 {
+		return nil, errors.New("threshold must be at least 1")
+	}
+	if masterSecretKey == nil {
+		return nil, errors.New("master secret key is nil")
+	}
+
+	poly = newPolynomial(threshold)
 	poly[0].Set(masterSecretKey)
 
 	for i := 1; i < len(poly); i++ {
-		one := big.NewInt(int64(1))
-		max := big.NewInt(int64(0))
-		max.Sub(groupOrder, one)
-
-		r, err := rand.Int(rand.Reader, max)
+		coeff, err := randomNonZeroScalar()
 		if err != nil {
-			return PolynomialCoeff{}, err
+			return nil, err
 		}
-		r.Add(r, one)
-
-		poly[i] = kyber.Scalar.SetInt64(poly[i], r.Int64())
+		poly[i] = coeff
 	}
 	return poly, nil
 }
@@ -125,29 +152,29 @@ func Exp(base, exponent kyber.Scalar) kyber.Scalar {
 	return res
 }
 
-func GenerateMSKAndMPK(groupOrder *big.Int) (masterSecretKey kyber.Scalar, masterPublicKey kyber.Point) {
-	one := big.NewInt(int64(1))
-	max := big.NewInt(int64(0))
-	max.Sub(groupOrder, one)
 
-	r, err := rand.Int(rand.Reader, max)
+func GenerateMSKAndMPK(groupOrder *big.Int) (masterSecretKey kyber.Scalar, masterPublicKey kyber.Point, err error) {
+	q, err := scalarFieldOrder()
 	if err != nil {
-		fmt.Println("could not generate random master secret key")
-		return
+		return nil, nil, err
 	}
-	r.Add(r, one)
-	masterSecretKey = bls.NewKyberScalar().SetInt64(r.Int64())
+	if groupOrder == nil || groupOrder.Cmp(q) != 0 {
+		return nil, nil, errors.New("group order does not match the BLS12-381 scalar field order")
+	}
+
+	masterSecretKey, err = randomNonZeroScalar()
+	if err != nil {
+		return nil, nil, fmt.Errorf("could not generate master secret key: %w", err)
+	}
 
 	s := bls.NewBLS12381Suite()
-	PointG := s.G1().Point().Base()
-	masterPublicKey = s.G1().Point().Mul(masterSecretKey, PointG)
+	masterPublicKey = s.G1().Point().Mul(masterSecretKey, s.G1().Point().Base())
 
-	return masterSecretKey, masterPublicKey
+	return masterSecretKey, masterPublicKey, nil
 }
 
 func GenerateShares(numberOfShares, threshold uint32) (shares []Share, MPK kyber.Point, commits Commitments, err error) {
 	buf := make([]byte, 128)
-	groupOrder := bigFromHex("0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001")
 	s := bls.NewBLS12381Suite()
 
 	_, err = rand.Read(buf)
@@ -157,9 +184,9 @@ func GenerateShares(numberOfShares, threshold uint32) (shares []Share, MPK kyber
 	secretVal := buf
 	masterSecretKey, _ := h3(s, secretVal, []byte("msg"))
 	MPK = s.G1().Point().Mul(masterSecretKey, s.G1().Point().Base())
-	polynomial, err := createRandomPolynomial(threshold, masterSecretKey, groupOrder)
+	polynomial, err := createRandomPolynomial(threshold, masterSecretKey)
 	if err != nil {
-		return shares, nil, nil, fmt.Errorf("shares could not be created due to random polynomial generation failing")
+		return shares, nil, nil, fmt.Errorf("shares could not be created due to random polynomial generation failing: %w", err)
 	}
 
 	randomPoly := polynomial
