@@ -1,6 +1,7 @@
 package distIBE
 
 import (
+	"bytes"
 	"sync"
 	"testing"
 
@@ -292,13 +293,12 @@ func TestAggregateSKNoPanicOnBadInput(t *testing.T) {
 	}
 	requireInvalid(t, invalid, 2)
 
-	// Extra commitments are still ignored, as before.
+	// Extra commitments are ignored.
 	e, c := aggInputs(s, shares, []int{1, 2, 3}, id)
 	sk, invalid = AggregateSK(s, e, append(c, commits[0]), id)
 	requireInvalid(t, invalid)
 	requireDecrypts(t, s, mpk, sk, id)
 }
-
 
 func TestAggregateSKWithThresholdConcurrent(t *testing.T) {
 	s, shares, mpk, id := newAggSetup(t, 5, 3)
@@ -317,6 +317,149 @@ func TestAggregateSKWithThresholdConcurrent(t *testing.T) {
 	for g := range keys {
 		if errs[g] != nil || !isIdentityKeyFor(s, mpk, keys[g], id) {
 			t.Fatalf("goroutine %d: err=%v", g, errs[g])
+		}
+	}
+}
+
+func TestAggregateSKDoesNotModifyInputs(t *testing.T) {
+	s, shares, mpk, id := newAggSetup(t, 5, 3)
+	extracted, commits := aggInputs(s, shares, []int{1, 2, 3}, id)
+	before := make([][]byte, len(extracted))
+	for i := range extracted {
+		before[i], _ = extracted[i].SK.MarshalBinary()
+	}
+
+	sk1, invalid := AggregateSK(s, extracted, commits, id)
+	requireInvalid(t, invalid)
+	requireDecrypts(t, s, mpk, sk1, id)
+	for i := range extracted {
+		after, _ := extracted[i].SK.MarshalBinary()
+		if !bytes.Equal(before[i], after) {
+			t.Fatal("input share was modified")
+		}
+	}
+	sk2, invalid := AggregateSK(s, extracted, commits, id)
+	requireInvalid(t, invalid)
+	if sk2 == nil || !sk2.Equal(sk1) {
+		t.Fatal("second call gave a different key")
+	}
+}
+
+// Run with -race.
+func TestAggregateSKConcurrent(t *testing.T) {
+	s, shares, mpk, id := newAggSetup(t, 5, 3)
+	extracted, commits := aggInputs(s, shares, []int{1, 2, 3}, id)
+	keys := make([]kyber.Point, 4)
+	var wg sync.WaitGroup
+	for g := range keys {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			keys[g], _ = AggregateSK(s, extracted, commits, id)
+		}(g)
+	}
+	wg.Wait()
+	for g := range keys {
+		if keys[g] == nil || !isIdentityKeyFor(s, mpk, keys[g], id) {
+			t.Fatalf("goroutine %d: wrong key", g)
+		}
+	}
+}
+
+func TestAggregateSKWithThresholdRandomized(t *testing.T) {
+	const n, threshold = 7, 4
+	rounds := 300
+	if testing.Short() {
+		rounds = 30
+	}
+	s := bls.NewBLS12381Suite()
+	shares, mpk, vss, err := GenerateShares(n, threshold)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := []byte("randomized")
+	commitOf := make([]Commitment, n+1)
+	for i := uint32(1); i <= n; i++ {
+		commitOf[i] = keeperCommitment(s, vss, i)
+	}
+
+	for round := 0; round < rounds; round++ {
+		var keys []ExtractedKey
+		var commits []Commitment
+		honest := map[uint32]bool{}
+		wrongIndex := map[uint32]bool{}
+		badKey := map[uint32]bool{}
+
+		for slot, slots := 0, randInt(t, 11); slot < slots; slot++ {
+			k := uint32(randInt(t, n) + 1)
+			other := uint32(randInt(t, n) + 1)
+			key := Extract(s, shares[k-1].Value, k, id)
+			switch randInt(t, 6) {
+			case 1:
+				key.Index = uint32(randInt(t, n+2))
+			case 2:
+				key.SK = s.G2().Point().Pick(s.RandomStream())
+			case 3:
+				key = Extract(s, shares[other-1].Value, other, id)
+			case 4:
+				key.SK = Extract(s, shares[other-1].Value, k, id).SK
+			}
+			keys = append(keys, key)
+			commits = append(commits, commitOf[k])
+
+			switch {
+			case key.Index != k:
+				wrongIndex[k] = true
+			case key.SK.Equal(Extract(s, shares[k-1].Value, k, id).SK):
+				honest[k] = true
+			default:
+				badKey[k] = true
+			}
+		}
+
+		want := map[uint32]bool{}
+		for k := range wrongIndex {
+			want[k] = true
+		}
+		for k := range badKey {
+			if !honest[k] {
+				want[k] = true
+			}
+		}
+
+		sk, invalid, err := AggregateSKWithThreshold(s, keys, commits, id, threshold)
+		if len(honest) >= threshold {
+			if err != nil || !isIdentityKeyFor(s, mpk, sk, id) {
+				t.Fatalf("round %d: %d honest keepers but err=%v", round, len(honest), err)
+			}
+		} else if err == nil || sk != nil {
+			t.Fatalf("round %d: only %d honest keepers but got a key", round, len(honest))
+		}
+		got := map[uint32]bool{}
+		for _, k := range invalid {
+			if got[k] {
+				t.Fatalf("round %d: %d reported twice", round, k)
+			}
+			got[k] = true
+		}
+		if len(got) != len(want) {
+			t.Fatalf("round %d: invalid=%v, want %v", round, invalid, want)
+		}
+		for k := range want {
+			if !got[k] {
+				t.Fatalf("round %d: invalid=%v, want %v", round, invalid, want)
+			}
+		}
+
+		oldSK, oldInvalid := AggregateSK(s, keys, commits, id)
+		if len(oldInvalid) != len(invalid) {
+			t.Fatalf("round %d: AggregateSK reports %v, want %v", round, oldInvalid, invalid)
+		}
+		if len(honest) == 0 && oldSK != nil {
+			t.Fatalf("round %d: AggregateSK returned a key with no valid share", round)
+		}
+		if len(honest) >= threshold && (oldSK == nil || !oldSK.Equal(sk)) {
+			t.Fatalf("round %d: AggregateSK disagrees", round)
 		}
 	}
 }

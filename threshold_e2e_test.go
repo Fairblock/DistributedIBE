@@ -31,9 +31,7 @@ func randomSubset(t *testing.T, n, k int) []int {
 	return idx[:k]
 }
 
-// aggregateFor extracts fresh identity-key shares for the given keepers and
-// aggregates them. Shares are made fresh on every call because AggregateSK
-// modifies its inputs in place.
+// aggregateFor extracts the given keepers' shares and aggregates them.
 func aggregateFor(s pairing.Suite, shares []Share, keepers []int, id []byte) (kyber.Point, []uint32) {
 	var commits []Commitment
 	var extracted []ExtractedKey
@@ -88,8 +86,7 @@ func TestThresholdEndToEnd(t *testing.T) {
 
 			id := []byte(fmt.Sprintf("round-%d-%d", tc.n, tc.threshold))
 
-			// Exactly t keepers, several random subsets: every subset must give
-			// the same correct identity key, and decryption must succeed.
+			// Any t keepers give the same key.
 			var firstSK kyber.Point
 			for trial := 0; trial < 5; trial++ {
 				keepers := randomSubset(t, tc.n, tc.threshold)
@@ -138,5 +135,121 @@ func TestThresholdEndToEnd(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func randInt(t *testing.T, n int) int {
+	v, err := rand.Int(rand.Reader, big.NewInt(int64(n)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return int(v.Int64())
+}
+
+// keeperCommitment derives keeper i's public share from the VSS commitments.
+func keeperCommitment(s pairing.Suite, commits Commitments, i uint32) Commitment {
+	x := bls.NewKyberScalar().SetInt64(int64(i))
+	xk := bls.NewKyberScalar().One()
+	sp := s.G1().Point().Null()
+	for _, c := range commits {
+		sp.Add(sp, s.G1().Point().Mul(xk, c))
+		xk = bls.NewKyberScalar().Mul(xk, x)
+	}
+	return Commitment{SP: sp, Index: i}
+}
+
+func TestEncryptionRejectsNilKeys(t *testing.T) {
+	_, mpk, err := GenerateMSKAndMPK(blsScalarOrder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := []byte("id")
+	var ct bytes.Buffer
+	if err := enc.Encrypt(nil, id, &ct, bytes.NewBufferString("msg")); err == nil {
+		t.Fatal("encrypt with nil public key accepted")
+	}
+	ct.Reset()
+	if err := enc.Encrypt(mpk, id, &ct, bytes.NewBufferString("msg")); err != nil {
+		t.Fatal(err)
+	}
+	var pt bytes.Buffer
+	if err := enc.Decrypt(mpk, nil, &pt, &ct); err == nil {
+		t.Fatal("decrypt with nil key accepted")
+	}
+}
+
+func TestEndToEndWithMaliciousKeepers(t *testing.T) {
+	const n, threshold = 9, 5
+	s := bls.NewBLS12381Suite()
+	shares, mpk, vss, err := GenerateShares(n, threshold)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vss) != threshold || !vss[0].Equal(mpk) {
+		t.Fatal("bad VSS commitments")
+	}
+	for _, sh := range shares {
+		if !VerifyVSSShare(sh, vss) {
+			t.Fatal("share failed VSS check")
+		}
+	}
+
+	for _, id := range [][]byte{[]byte("100"), []byte("101"), []byte("102")} {
+		msg := "message for round " + string(id)
+		var ct bytes.Buffer
+		if err := enc.Encrypt(mpk, id, &ct, bytes.NewBufferString(msg)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Keepers 1-5 are honest, 6 claims index 1, 7 sends junk,
+		// 8 resends keeper 2's share and 9 is offline.
+		var keys []ExtractedKey
+		var commits []Commitment
+		for i := uint32(1); i <= 8; i++ {
+			k := Extract(s, shares[i-1].Value, i, id)
+			switch i {
+			case 6:
+				k.Index = 1
+			case 7:
+				k.SK = s.G2().Point().Pick(s.RandomStream())
+			case 8:
+				k = Extract(s, shares[1].Value, 2, id)
+			}
+			keys = append(keys, k)
+			commits = append(commits, keeperCommitment(s, vss, i))
+		}
+
+		sk, invalid, err := AggregateSKWithThreshold(s, keys, commits, id, threshold)
+		if err != nil {
+			t.Fatalf("round %s: %v", id, err)
+		}
+		requireInvalid(t, invalid, 6, 7, 8)
+		var pt bytes.Buffer
+		if err := enc.Decrypt(mpk, sk, &pt, bytes.NewReader(ct.Bytes())); err != nil || pt.String() != msg {
+			t.Fatalf("round %s: decrypt failed: %v", id, err)
+		}
+
+		oldSK, oldInvalid := AggregateSK(s, keys, commits, id)
+		requireInvalid(t, oldInvalid, 6, 7, 8)
+		if oldSK == nil || !oldSK.Equal(sk) {
+			t.Fatalf("round %s: AggregateSK disagrees", id)
+		}
+
+		if sk, _, err := AggregateSKWithThreshold(s, keys[1:], commits[1:], id, threshold); err == nil || sk != nil {
+			t.Fatalf("round %s: aggregated with only 4 honest keepers", id)
+		}
+
+		var ct2, pt2 bytes.Buffer
+		if err := enc.Encrypt(mpk, []byte("999"), &ct2, bytes.NewBufferString(msg)); err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.Decrypt(mpk, sk, &pt2, &ct2); err == nil {
+			t.Fatalf("round %s: key opened another round", id)
+		}
+	}
+
+	msk, err := RegenerateSecret(threshold, shares[2:2+threshold])
+	if err != nil || !s.G1().Point().Mul(msk, nil).Equal(mpk) {
+		t.Fatalf("RegenerateSecret: %v", err)
 	}
 }

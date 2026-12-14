@@ -1,8 +1,6 @@
 package distIBE
 
 import (
-	"reflect"
-
 	"github.com/drand/kyber"
 	"github.com/drand/kyber/pairing"
 )
@@ -24,6 +22,6 @@ func VerifyShare(s pairing.Suite, c Commitment, share ExtractedKey, qid kyber.Po
 	a := s.Pair(c.SP.Clone(), qid.Clone())
 	//e(P, s1 * H(ID))
 	b := s.Pair(s.G1().Point().Base(), share.SK.Clone())
-	return reflect.DeepEqual(a, b)
+	return a.Equal(b)
 
 }

@@ -93,7 +93,7 @@ func wrap(pk kyber.Point, fileKey []byte, id []byte) ([]*Stanza, error) {
 }
 
 func lock(publicKey kyber.Point, id []byte, data []byte) (*ibe.Ciphertext, error) {
-	if publicKey.Equal(publicKey.Null()) {
+	if publicKey == nil || publicKey.Equal(publicKey.Null()) {
 		return nil, fmt.Errorf("ErrInvalidPublicKey")
 	}
 

@@ -108,7 +108,7 @@ func bytesToCiphertext(b []byte) (*ibe.Ciphertext, error) {
 	cipherV := make([]byte, cipherVLen)
 	copy(cipherV, b[kyberPointLen:kyberPointLen+cipherVLen])
 
-	cipherW := make([]byte, cipherVLen)
+	cipherW := make([]byte, cipherWLen)
 	copy(cipherW, b[kyberPointLen+cipherVLen:])
 
 	var u bls.KyberG1
@@ -126,7 +126,9 @@ func bytesToCiphertext(b []byte) (*ibe.Ciphertext, error) {
 }
 
 func unlock(publicKey kyber.Point, signature kyber.Point, ciphertext *ibe.Ciphertext) ([]byte, error) {
-
+	if signature == nil {
+		return nil, errors.New("decryption key is nil")
+	}
 	data, err := ibe.DecryptCCAonG1(bls.NewBLS12381Suite(), signature, ciphertext)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt dek: %w", err)

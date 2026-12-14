@@ -33,7 +33,6 @@ func AggregateSK(s pairing.Suite, receivedShares []ExtractedKey, commitments []C
 	return SK, invalid
 }
 
-
 func AggregateSKWithThreshold(s pairing.Suite, receivedShares []ExtractedKey, commitments []Commitment, id []byte, threshold uint32) (kyber.Point, []uint32, error) {
 	if threshold == 0 {
 		return nil, nil, errors.New("threshold must be at least 1")
@@ -57,7 +56,6 @@ func AggregateSKWithThreshold(s pairing.Suite, receivedShares []ExtractedKey, co
 	}
 	return sk, invalid, nil
 }
-
 
 func verifyShares(s pairing.Suite, receivedShares []ExtractedKey, commitments []Commitment, id []byte) ([]ExtractedKey, []uint32, []uint32, error) {
 	if len(commitments) < len(receivedShares) {
@@ -106,18 +104,14 @@ func verifyShares(s pairing.Suite, receivedShares []ExtractedKey, commitments []
 func processSK(suite pairing.Suite, share ExtractedKey, S []uint32) ExtractedKey {
 
 	lagrangeCoef := LagrangeCoefficient(suite, share.Index, S)
-	idenityKey := share.SK.Mul(lagrangeCoef, share.SK)
+	idenityKey := suite.G2().Point().Mul(lagrangeCoef, share.SK)
 	return ExtractedKey{idenityKey, share.Index}
 }
 
 func aggregate(keys ...kyber.Point) kyber.Point {
-	var sk = keys[0]
-	for _, key := range keys {
-
-		if key != sk {
-			sk.Add(sk, key)
-		}
+	sk := keys[0].Clone()
+	for _, key := range keys[1:] {
+		sk.Add(sk, key)
 	}
-
 	return sk
 }

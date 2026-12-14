@@ -62,7 +62,6 @@ func newPolynomial(threshold uint32) PolynomialCoeff {
 	return poly
 }
 
-
 func scalarFieldOrder() (*big.Int, error) {
 	s, ok := bls.NewKyberScalar().(*mod.Int)
 	if !ok || s.M == nil || s.M.Sign() <= 0 {
@@ -70,7 +69,6 @@ func scalarFieldOrder() (*big.Int, error) {
 	}
 	return new(big.Int).Set(s.M), nil
 }
-
 
 func randomNonZeroScalar() (kyber.Scalar, error) {
 	q, err := scalarFieldOrder()
@@ -88,7 +86,6 @@ func randomNonZeroScalar() (kyber.Scalar, error) {
 
 	return mod.NewInt(r, q), nil
 }
-
 
 func createRandomPolynomial(threshold uint32, masterSecretKey kyber.Scalar) (poly PolynomialCoeff, err error) {
 	if threshold == 0 {
@@ -152,7 +149,6 @@ func Exp(base, exponent kyber.Scalar) kyber.Scalar {
 	return res
 }
 
-
 func GenerateMSKAndMPK(groupOrder *big.Int) (masterSecretKey kyber.Scalar, masterPublicKey kyber.Point, err error) {
 	q, err := scalarFieldOrder()
 	if err != nil {
@@ -173,20 +169,22 @@ func GenerateMSKAndMPK(groupOrder *big.Int) (masterSecretKey kyber.Scalar, maste
 	return masterSecretKey, masterPublicKey, nil
 }
 
+// GenerateShares splits a new master key into numberOfShares shares; any
+// threshold of them recover it.
 func GenerateShares(numberOfShares, threshold uint32) (shares []Share, MPK kyber.Point, commits Commitments, err error) {
-	buf := make([]byte, 128)
+	if threshold == 0 || threshold > numberOfShares {
+		return nil, nil, nil, fmt.Errorf("threshold must be between 1 and %d, got %d", numberOfShares, threshold)
+	}
 	s := bls.NewBLS12381Suite()
 
-	_, err = rand.Read(buf)
+	masterSecretKey, err := randomNonZeroScalar()
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	secretVal := buf
-	masterSecretKey, _ := h3(s, secretVal, []byte("msg"))
 	MPK = s.G1().Point().Mul(masterSecretKey, s.G1().Point().Base())
 	polynomial, err := createRandomPolynomial(threshold, masterSecretKey)
 	if err != nil {
-		return shares, nil, nil, fmt.Errorf("shares could not be created due to random polynomial generation failing: %w", err)
+		return nil, nil, nil, fmt.Errorf("shares could not be created due to random polynomial generation failing: %w", err)
 	}
 
 	randomPoly := polynomial
@@ -277,14 +275,14 @@ func lagrangeCoefficientFromShares(indexJ kyber.Scalar, shares []Share) kyber.Sc
 	denominator := bls.NewKyberScalar().SetInt64(int64(1))
 
 	for _, share := range shares {
-		if share.Index != indexJ {
+		if !share.Index.Equal(indexJ) {
 			nominator.Mul(nominator, share.Index)
 
 			denominator.Mul(denominator, bls.NewKyberScalar().SetInt64(int64(1)).Add(share.Index, bls.NewKyberScalar().SetInt64(int64(1)).Neg(indexJ)))
 
 		}
 	}
-	return bls.NewKyberScalar().SetInt64(int64(1)).Div(nominator, denominator) // Inverse will panic if denominator is 0
+	return bls.NewKyberScalar().SetInt64(int64(1)).Div(nominator, denominator)
 }
 
 func LagrangeCoefficient(suite pairing.Suite, signer uint32, S []uint32) kyber.Scalar {
@@ -314,8 +312,19 @@ func LagrangeCoefficient(suite pairing.Suite, signer uint32, S []uint32) kyber.S
 }
 
 func RegenerateSecret(threshold uint32, shares []Share) (masterSecretKey kyber.Scalar, err error) {
-	if uint32(len(shares)) != threshold {
-		return masterSecretKey, fmt.Errorf("not enough shares to reconstruct master secret key")
+	if threshold == 0 || uint32(len(shares)) != threshold {
+		return nil, fmt.Errorf("need exactly %d shares, got %d", threshold, len(shares))
+	}
+	zero := bls.NewKyberScalar().Zero()
+	for i, share := range shares {
+		if share.Index == nil || share.Value == nil || share.Index.Equal(zero) {
+			return nil, errors.New("share has a missing value or zero index")
+		}
+		for _, other := range shares[:i] {
+			if share.Index.Equal(other.Index) {
+				return nil, errors.New("duplicate share index")
+			}
+		}
 	}
 
 	masterSecretKey = bls.NewKyberScalar().Zero()
@@ -340,7 +349,17 @@ func GenerateCommits(polynomial PolynomialCoeff) (commits Commitments) {
 	return commits
 }
 
+// VerifyVSSShare checks share against the dealer's commitments. Callers must
+// also check that len(commits) equals the threshold.
 func VerifyVSSShare(share Share, commits Commitments) bool {
+	if len(commits) == 0 || share.Index == nil || share.Value == nil || share.Index.Equal(bls.NewKyberScalar().Zero()) {
+		return false
+	}
+	for _, c := range commits {
+		if c == nil {
+			return false
+		}
+	}
 	s := bls.NewBLS12381Suite()
 	PointG := s.G1().Point().Base()
 

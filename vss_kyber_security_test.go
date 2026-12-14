@@ -21,7 +21,6 @@ func scalarValue(t *testing.T, s kyber.Scalar) *big.Int {
 	return new(big.Int).Set(&m.V)
 }
 
-
 func checkFullWidthRandom(t *testing.T, what string, v *big.Int) {
 	t.Helper()
 	if v.Sign() <= 0 || v.Cmp(blsScalarOrder) >= 0 {
@@ -36,7 +35,6 @@ func checkFullWidthRandom(t *testing.T, what string, v *big.Int) {
 	}
 }
 
-
 func expectedBitProbability(k int) float64 {
 	// Count values in [0, q) with bit k set; 0 does not have it set, so this is
 	// also the count over [1, q-1].
@@ -50,7 +48,6 @@ func expectedBitProbability(k int) float64 {
 	p, _ := new(big.Rat).SetFrac(count, new(big.Int).Sub(blsScalarOrder, big.NewInt(1))).Float64()
 	return p
 }
-
 
 func checkBitBalance(t *testing.T, what string, values []*big.Int) {
 	t.Helper()
@@ -217,5 +214,104 @@ func TestGenerateSharesStillReconstructs(t *testing.T) {
 	s := bls.NewBLS12381Suite()
 	if !s.G1().Point().Mul(secret, nil).Equal(mpk) {
 		t.Fatal("reconstructed secret does not match master public key")
+	}
+}
+
+func TestGenerateSharesRejectsBadParameters(t *testing.T) {
+	for _, p := range []struct{ n, t uint32 }{{0, 0}, {3, 0}, {0, 1}, {3, 4}, {1, 2}} {
+		if shares, mpk, commits, err := GenerateShares(p.n, p.t); err == nil || shares != nil || mpk != nil || commits != nil {
+			t.Fatalf("GenerateShares(%d, %d) accepted", p.n, p.t)
+		}
+	}
+	for _, p := range []struct{ n, t uint32 }{{1, 1}, {3, 3}, {5, 1}} {
+		shares, _, commits, err := GenerateShares(p.n, p.t)
+		if err != nil || len(shares) != int(p.n) || len(commits) != int(p.t) {
+			t.Fatalf("GenerateShares(%d, %d): err=%v", p.n, p.t, err)
+		}
+	}
+}
+
+func TestGenerateSharesMasterKey(t *testing.T) {
+	s := bls.NewBLS12381Suite()
+	for i := 0; i < 300; i++ {
+		shares, mpk, commits, err := GenerateShares(3, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msk, err := RegenerateSecret(2, shares[:2])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !s.G1().Point().Mul(msk, nil).Equal(mpk) || !commits[0].Equal(mpk) {
+			t.Fatal("master key does not match master public key")
+		}
+		checkFullWidthRandom(t, "master secret key", scalarValue(t, msk))
+	}
+}
+
+func TestVerifyVSSShareRejectsBadInput(t *testing.T) {
+	shares, _, commits, err := GenerateShares(4, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := shares[1]
+	if !VerifyVSSShare(good, commits) {
+		t.Fatal("valid share rejected")
+	}
+
+	cases := []struct {
+		name    string
+		share   Share
+		commits Commitments
+	}{
+		{"no commitments", good, nil},
+		{"nil commitment", good, Commitments{commits[0], nil, commits[2]}},
+		{"nil index", Share{Value: good.Value}, commits},
+		{"nil value", Share{Index: good.Index}, commits},
+		{"index 0", Share{Index: bls.NewKyberScalar().Zero(), Value: good.Value}, commits},
+		{"wrong value", Share{Index: good.Index, Value: shares[2].Value}, commits},
+	}
+	for _, c := range cases {
+		if VerifyVSSShare(c.share, c.commits) {
+			t.Fatalf("%s: accepted", c.name)
+		}
+	}
+}
+
+func TestRegenerateSecretRejectsBadShares(t *testing.T) {
+	s := bls.NewBLS12381Suite()
+	shares, mpk, _, err := GenerateShares(5, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Indices are compared by value, not by pointer.
+	copies := make([]Share, 3)
+	for i, sh := range shares[1:4] {
+		copies[i] = Share{Index: sh.Index.Clone(), Value: sh.Value.Clone()}
+	}
+	msk, err := RegenerateSecret(3, copies)
+	if err != nil || !s.G1().Point().Mul(msk, nil).Equal(mpk) {
+		t.Fatalf("valid shares: err=%v", err)
+	}
+
+	sameIndex := Share{Index: shares[0].Index.Clone(), Value: shares[0].Value}
+	cases := []struct {
+		name      string
+		threshold uint32
+		shares    []Share
+	}{
+		{"too few", 3, shares[:2]},
+		{"duplicate index", 3, []Share{shares[0], sameIndex, shares[2]}},
+		{"same share twice", 3, []Share{shares[0], shares[0], shares[2]}},
+		{"index 0", 3, []Share{{Index: bls.NewKyberScalar().Zero(), Value: shares[0].Value}, shares[1], shares[2]}},
+		{"nil index", 3, []Share{{Value: shares[0].Value}, shares[1], shares[2]}},
+		{"nil value", 3, []Share{{Index: shares[0].Index}, shares[1], shares[2]}},
+		{"threshold 0", 0, nil},
+	}
+	for _, c := range cases {
+		if _, err := RegenerateSecret(c.threshold, c.shares); err == nil {
+			t.Fatalf("%s: accepted", c.name)
+		}
 	}
 }

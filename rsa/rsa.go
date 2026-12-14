@@ -27,7 +27,10 @@ func RSA_Encrypt(secretMessage string, key rsa.PublicKey) (string,error) {
 }
 
 func RSA_Decrypt(cipherText string, privKey rsa.PrivateKey) (string, error) {
-	ct, _ := base64.StdEncoding.DecodeString(cipherText)
+	ct, err := base64.StdEncoding.DecodeString(cipherText)
+	if err != nil {
+		return "", err
+	}
 	label := []byte("OAEP Encrypted")
 	rng := rand.Reader
 	plaintext, err := rsa.DecryptOAEP(sha256.New(), rng, &privKey, ct, label)
